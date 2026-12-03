@@ -1,0 +1,34 @@
+{
+  "title": "Mnemona: Mid-Thought Virtual Memory, Scale-Invariant Module Composition, and Co-Paged Safety Gates for Frozen Reasoning LLMs",
+  "upload_type": "publication",
+  "publication_type": "preprint",
+  "creators": [
+    {
+      "name": "Sierikov, Dmitry"
+    }
+  ],
+  "description": "Preprint investigating dynamic mid-thought KV capsule paging for frozen reasoning language models via the SO(2) rotary position group law R(Delta)R(p) = R(p + Delta), per-channel 4-bit key quantisation, just-in-time .memo module archives, scale-invariant Sidak-Gumbel module routing under finite-N pivotal calibration, and co-paged tool governance gates across 1,180 GPU evaluation episodes on Qwen3-1.7B and Qwen3-8B.",
+  "license": "cc-by-4.0",
+  "keywords": [
+    "large language models",
+    "KV cache",
+    "rotary position embedding",
+    "chain-of-thought reasoning",
+    "retrieval-augmented generation",
+    "random matrix theory",
+    "extreme value statistics",
+    "AI safety"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "10.5281/zenodo.24735154",
+      "relation": "cites",
+      "resource_type": "software"
+    },
+    {
+      "identifier": "https://github.com/dimaq12/mnemona-paper",
+      "relation": "isSupplementedBy",
+      "resource_type": "other"
+    }
+  ]
+}

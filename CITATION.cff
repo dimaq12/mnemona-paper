@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "If you cite this preprint, please use the metadata below."
+title: "Mnemona: Mid-Thought Virtual Memory, Scale-Invariant Module Composition, and Co-Paged Safety Gates for Frozen Reasoning LLMs"
+type: article
+authors:
+  - family-names: Sierikov
+    given-names: Dmitry
+    email: dmitry.serikoff@gmail.com
+date-released: "2026-12-03"
+version: "1.0.1"
+license: CC-BY-4.0
+doi: "10.5281/zenodo.24782171"
+url: "https://doi.org/10.5281/zenodo.24782171"
+repository-code: "https://github.com/dimaq12/mnemona-paper"
