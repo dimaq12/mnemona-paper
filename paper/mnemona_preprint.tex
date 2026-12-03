@@ -1,0 +1,403 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[letterpaper,margin=0.72in,columnsep=0.25in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath}
+\usepackage{amsthm}
+\usepackage{newtxtext,newtxmath}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+\newcommand{\think}{\texttt{<think>}}
+\newcommand{\memo}{\texttt{.memo}}
+\newcommand{\Rp}{\ensuremath{R(+\Delta)}}
+\newcommand{\Phibar}{\bar\Phi}
+
+\title{\bfseries Mnemona: Mid-Thought Virtual Memory, Scale-Invariant Module Composition,\\ and Co-Paged Safety Gates for Frozen Reasoning LLMs}
+\author{Dmitry Sierikov\\ \texttt{dmitry.serikoff@gmail.com}}
+\date{Preprint}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Reasoning language models often spend hundreds or thousands of tokens inside an internal \think{} trace before producing an answer, yet standard retrieval-augmented generation fixes the retrieved context before reasoning begins. We investigate whether precomputed key/value states (\emph{capsules}), packaged into modular \memo{} archives, can be paged directly into the KV cache of a frozen model mid-thought without recomputing existing tokens. Our insertion operator exploits the rotary position group identity $R(\Delta)R(p)=R(p+\Delta)$: when a capsule of length $\Delta$ is spliced into the memory prefix, all subsequent cached keys are rotated in place by \Rp{} while values remain untouched. On Qwen3-1.7B and Qwen3-8B, 4-bit capsules preserve 99.95\% and 99.99\% of the joint-prefill NLL gain for a single capsule, and 99.6\% and 99.3\% when spliced mid-sequence, provided keys are quantised per channel as in KIVI; naive per-token 4-bit grouping collapses to 4.5\% on Qwen3-1.7B because learned \texttt{k\_norm} weights induce channel outliers up to 116$\times$ the median. To route queries across mounted modules whose sizes differ by orders of magnitude, we establish three results: an order-statistic self-masking bound $Z_{(r)}\le\sqrt{(N-r)/r}$ for within-module z-scores, the Gumbel mean shift of the null maximum in large modules, and a size-invariant Exp(1) null law under a \v{S}id\'ak transform with exact or pivotally calibrated finite-$N$ p-values, showing where naive median/MAD Gaussian and Student-$t$ plug-ins break down at small $N$. Across 1,180 GPU episodes spanning multi-hop codebase debugging (620), an anonymized 453-page enterprise documentation corpus (204), and a non-POSIX tool CLI (356), mid-\think{} paging surfaces full two- and three-hop dependency chains in 66.7\% of bug episodes compared with 0\% for one-shot text RAG, though end-to-end pytest repair remains modest (2/12 vs.\ 7/12 for a full-file text oracle on Qwen3-8B) and text RAG matches or leads on verbatim signatures and single-page facts. For the 453-page corpus, a 2.30\,MiB \memo{} archive reproduces a 9.54\,GiB int4 KV store (34/34 byte-identical transcripts) via just-in-time KV materialisation at roughly 88\,ms per 600 tokens, and v1$\to$v2 module hot-swap completes in 0.021\,ms (12/12 tasks). Co-paging safety policies alongside destructive tools yields 0/8 unconfirmed executions (vs.\ 8/8 under text RAG), while an exact-string decode mask eliminates verbatim secret leaks in visible answers (0/12) but leaves 5/12 misspelled near-leaks and 12/12 occurrences inside hidden \think{} traces.
+\end{abstract}
+
+% ===================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Models trained for extended chain-of-thought reasoning, such as Qwen3 \citep{yang2025qwen3} and DeepSeek-R1 \citep{guo2025deepseekr1}, routinely discover which function, policy, or cross-referenced document they need only partway through a \think{} trace. Conventional retrieval-augmented generation \citep{lewis2020rag} commits to a fixed top-$k$ text context before generation starts: if a hop-2 or hop-3 dependency shares no vocabulary with the user's question, one-shot retrieval cannot fetch it. Active retrieval methods \citep{jiang2023flare} issue new queries mid-generation, but inject raw text that forces prompt re-prefilling or context restarts. Conversely, modular KV-reuse systems---Prompt Cache \citep{gim2024promptcache}, TurboRAG \citep{lu2024turborag}, and CacheBlend \citep{yao2025cacheblend}---avoid prefill overhead by precomputing chunk KV states, yet assemble those chunks statically before decoding. Here we study the dynamic counterpart of that problem: \emph{splicing precomputed KV capsules into a live cache mid-\think{}, triggered by the model's own intermediate reasoning, without re-encoding any already-cached token.}
+
+\paragraph{Technical foundations.} Our design combines several established building blocks from LLM serving and random-matrix statistics. Prompt Cache \citep{gim2024promptcache} reuses module states at fixed template slots, TurboRAG \citep{lu2024turborag} concatenates precomputed chunk caches and fine-tunes the model to read them, CacheBlend \citep{yao2025cacheblend} selectively recomputes cross-chunk tokens, and PagedAttention \citep{kwon2023pagedattention} virtualises physical KV blocks. For low-bit storage, KIVI \citep{liu2024kivi} and KVQuant \citep{hooper2024kvquant} showed that key activations exhibit severe per-channel outliers requiring channel-wise quantisation, with KVQuant also storing keys pre-RoPE as our capsules do; in Qwen3, channel spikes are further amplified by pre-RoPE RMS normalisation (\S\ref{sec:phase0}). Rotary position embeddings (RoPE) \citep{su2024roformer} represent relative distances through orthogonal $2\times2$ plane rotations, giving us an exact group action for mid-cache shifts. Token eviction via heavy-hitter accumulation \citep{zhang2023h2o} and attention sinks \citep{xiao2024streamingllm} inform our storage-tier baseline and fixed 6-token sink prefix. Finally, whereas tool syntax and safety constraints are typically trained into weights \citep{schick2023toolformer} or pasted into prompts where untrusted text widens the injection surface \citep{greshake2023indirect}, we package tool manuals and governance rules as co-paged KV capsules for an unmodified base model.
+
+\paragraph{Contributions.} We study four components and their failure boundaries:
+(i)~\emph{Mid-thought RoPE paging (\S\ref{sec:method}).} Writing a capsule of length $\Delta$ at memory offset $[M,M+\Delta)$ while rotating cached suffix keys by \Rp{} preserves exact relative positions across the prompt and ongoing \think{} trace without recomputing values or hidden states.
+(ii)~\emph{Just-in-time \memo{} archives (\S\ref{sec:enterprise}).} Storing compressed text, explicit reference links, an entity table, and int8 mid-layer \emph{passports} whitened via rotationally invariant covariance estimators \citep{bun2017cleaning,sierikov2026resona} shrinks a 9.54\,GiB int4 KV store to 2.30\,MiB while producing byte-identical outputs on cache hits and misses.
+(iii)~\emph{Scale-invariant module composition (\S\ref{sec:theory}).} Mounting small tool modules alongside tens of thousands of documentation capsules breaks naive within-module z-scoring due to small-$N$ variance inflation and large-$N$ extreme-value drift; we derive sharp bounds for both regimes, prove an exact Exp(1) null law under pivotal finite-$N$ \v{S}id\'ak calibration, and characterise when orthogonal query peeling improves multi-intent SNR.
+(iv)~\emph{Co-paged governance and hot-swap (\S\ref{sec:zvox}).} Graph-linking destructive tools to confirmation policies prevents unconfirmed executions in-context, while CPU-resident module algebra swaps API versions in sub-millisecond time.
+
+\paragraph{Empirical picture at a glance.} Table~\ref{tab:episodes} summarises all 1,180 GPU episodes evaluated on a single RTX 5090 (32\,GB). Mechanistically, pre-RoPE capture and module union/detach are exact to machine zero (0.0), and bf16 suffix rotation incurs $4.1\times10^{-3}$ to $4.6\times10^{-3}$ relative error at 4.2--4.6\,ms per page-in. Task-level outcomes show a clear division of labour rather than a uniform win over text RAG. One-shot text RAG remains at least as strong on verbatim function signatures (15/15 vs.\ 11/15 on Qwen3-1.7B) and single-page factual lookup (12/12 vs.\ 11/12), whereas mid-\think{} paging unlocks hidden multi-hop chains (66.7\% vs.\ 0\% chain visibility), cuts prompt prefill from thousands of tokens to roughly 42 tokens, and keeps safety policies attached to the tools they regulate. At the same time, seeing all hop capsules still converts into a passing pytest patch in only 2/12 episodes on Qwen3-8B, strict two-premise deduction ($A+B\Rightarrow C$) reaches at most 2/8 across all methods, cross-repository synthesis scores 0 across the board, and decode-time string masking protects only the visible output while leaving hidden \think{} tokens unmasked.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Overview of GPU evaluation episodes recounted from raw per-episode logs (single RTX 5090, 32\,GB, bf16 model weights).}
+\label{tab:episodes}
+\begin{tabular}{@{}lrl@{}}
+\toprule
+Study & Episodes & Seeds \\
+\midrule
+Codebase benchmark, Qwen3-1.7B (\S\ref{sec:codebase}) & 343 & 0, 1, 2 \\
+Codebase benchmark, Qwen3-8B (\S\ref{sec:codebase}) & 277 & 0, 1 \\
+Enterprise corpus, Qwen3-8B (\S\ref{sec:enterprise}) & 204 & 0 \\
+Tool CLI benchmark, Qwen3-8B (\S\ref{sec:zvox}) & 320 & 0, 1 \\
+Tool CLI v1$\to$v2 hot-swap, Qwen3-8B (\S\ref{sec:zvox}) & 36 & 0, 1 \\
+\midrule
+Total & 1,180 & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ===================================================================
+\section{Mathematical Formulation}
+\label{sec:method}
+
+\subsection{Pre-RoPE capture and key quantisation}
+Qwen3 employs grouped-query attention \citep{ainslie2023gqa} with learned per-head RMS normalisation (\texttt{k\_norm}) applied to keys immediately \emph{before} rotary embedding. Each document or code unit is prefilled in isolation behind a fixed 6-token attention sink, and we record $K^{\mathrm{raw}}=\texttt{k\_norm}(W_kx)$ together with $V=W_vx$ at every layer. Applying RoPE to $K^{\mathrm{raw}}$ at its original positions reconstructs the standard Hugging Face cache identically, with max $|\Delta|=0.0$ for both $K$ and $V$ on Qwen3-1.7B and Qwen3-8B (Table~\ref{tab:phase0}).
+
+\paragraph{Channel outliers after \texttt{k\_norm}.} Because \texttt{k\_norm} rescales coordinates with learned gains, $K^{\mathrm{raw}}$ develops persistent channel-wise spikes reaching 116$\times$ the median channel magnitude in layer 0 of Qwen3-1.7B. Quantising keys per token across \texttt{head\_dim} forces narrow channels into a coarse grid dictated by those spikes: on Qwen3-1.7B, single-capsule verbatim NLL-gain recovery drops to 4.5\% and held-out continuation recovery plunges to $-823\%$. Adopting KIVI's asymmetric 4-bit layout \citep{liu2024kivi}---per-channel groups of 32 tokens for $K^{\mathrm{raw}}$ and per-token groups of 64 dimensions for $V$, with fp16 scales and zero-points---restores 99.95\% verbatim and 99.98\% held-out recovery (Figure~\ref{fig:mechanism}b).
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figs/fig1_rope_shift_and_memo_tiers.pdf}
+\caption{Paging mechanism and numerical fidelity. (a)~Mid-\think{} insertion writes a capsule into $[M,M+\Delta)$ and rotates existing suffix keys by \Rp{} without re-encoding. (b)~Single-capsule NLL-gain recovery on Qwen3-1.7B under naive per-token int4 grouping versus KIVI per-channel key grouping. (c)~Maximum relative error of $R(\Delta)$ across precisions; the fp32 floor under default Hugging Face rotary tables stems from fp32 angle generation rather than the rotation itself.}
+\label{fig:mechanism}
+\end{figure*}
+
+\subsection{In-place RoPE shift during \texorpdfstring{\think{}}{<think>}}
+For head dimension $d$, rotary embedding acts block-diagonally on $d/2$ coordinate pairs as $R(p)=\bigoplus_{j}\mathrm{rot}(p\,\theta_j)\in SO(2)^{d/2}$, obeying the one-parameter group law
+\begin{equation}
+R(\Delta)\,R(p)=R(p+\Delta)\qquad\text{for all } p,\Delta .
+\label{eq:group}
+\end{equation}
+Suppose the live KV cache consists of the 6-token sink, mounted memory capsules occupying positions up to $M$, the user prompt, and $t$ generated \think{} tokens. When a trigger selects a new capsule of token length $\Delta$, we (1) rotate all cached keys from index $M$ onward by $R(\Delta)$, (2) materialise the capsule's keys as $R(M{:}M{+}\Delta)K^{\mathrm{raw}}$ alongside its unmodified values $V$ in $[M,M+\Delta)$, and (3) increment $M$ and the decode cursor by $\Delta$ (Algorithm~\ref{alg:pagein}, Figure~\ref{fig:mechanism}a). By \eqref{eq:group}, every shifted suffix key carries the exact rotary phase of its new absolute index, and pairwise relative distances inside the prompt--\think{} suffix are unchanged.
+
+Mid-sequence splicing makes the same cross-chunk attention approximation as Prompt Cache \citep{gim2024promptcache} (which CacheBlend \citep{yao2025cacheblend} partially repairs by recomputing a token subset): capsules are encoded without cross-attention to one another or to the prompt, and tokens generated \emph{before} step $t$ retain representations formed prior to the page-in. Subsequent \think{} and answer tokens attend directly to the newly inserted capsule; \S\ref{sec:phase0} quantifies the resulting NLL gap.
+
+\begin{algorithm}[t]
+\caption{Mid-\think{} capsule page-in (at decode step)}
+\label{alg:pagein}
+\begin{algorithmic}[1]
+\Require live cache $\mathcal{C}$, memory boundary $M$, capsule $(K^{\mathrm{raw}},V)$ of length $\Delta$
+\State \textbf{trigger}: exact symbol/title/entity hit in recent \think{} tokens, or whitened passport score $z>z^\star$ (polled every 16 tokens)
+\For{each transformer layer $\ell$}
+  \State $K_\ell[M{:}] \gets R(\Delta)\,K_\ell[M{:}]$ \Comment{in-place suffix rotation}
+  \State splice $R(M{:}M{+}\Delta)K^{\mathrm{raw}}_\ell$, $V_\ell$ into $[M,M+\Delta)$
+\EndFor
+\State $M\gets M+\Delta$; decode position $\gets$ decode position $+\Delta$
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Retrieval passports and mid-\think{} triggers.} Initial capsule mounting combines BM25 \citep{robertson2009bm25} with dense cosine scoring over compact capsule \emph{passports}. Each passport is the token-averaged layer-18 hidden state of its capsule, whitened against the corpus covariance via rotationally invariant Mar\v{c}enko--Pastur shrinkage \citep{marchenko1967distribution,bun2017cleaning} implemented in \texttt{resona} \citep{sierikov2026resona}. Once decoding enters \think{}, we poll every 16 tokens and page in an unmounted capsule whenever the recent trace names its symbol, title, or rare entity, or when the whitened similarity between the current layer-18 thought state and a graph neighbour crosses a fixed threshold $z^\star$ ($2.5$ on code, $2.3$ on enterprise docs, set prior to evaluation).
+
+\paragraph{Decode-time logit gates.} Outside \think{}, an optional positive syntax lock adds $\beta=6$ to the continuation token whenever the trailing $k\in\{8,6,5\}$ tokens match a mounted capsule span; an optional negative DLP gate adds $\beta=-10^{9}$ to any token that would complete a protected literal. Our ablations below show that the positive lock leaves task accuracy unchanged, whereas the negative gate acts strictly as a surface-output filter.
+
+\subsection{Exact module algebra}
+Because capsules are keyed by source module and model weights remain frozen, a \memo{} collection supports dictionary union $A\oplus B$ and source-filtered detachment $A\ominus B$ with zero numerical drift. On Qwen3-1.7B, merging 42-capsule and 198-capsule modules on CPU takes a median of 0.0076\,ms with 0 evictions; $(A\oplus B)\ominus A$ matches a clean disk load of $B$ to max $|\Delta|=0.0$, and detaching all modules restores the frozen base model's logits to max $|\Delta\text{logit}|=0.0$ across 20 test prompts. These identities reflect clean state isolation in external memory rather than weight-space unlearning.
+
+% ===================================================================
+\subsection{Composing modules of heterogeneous size}
+\label{sec:theory}
+
+Mounting $K$ modules of widely varying cardinalities $N_1,\dots,N_K$---for instance, a 24-command CLI manual alongside a 50,000-capsule documentation archive---creates a severe scale mismatch if each module standardises its own similarity scores $s_{m,i}$. Below we establish four analytical properties of multi-module routing, verified symbolically or in 40-digit arithmetic and cross-checked against $10^5$ Monte-Carlo null realisations per $N$ (Table~\ref{tab:theory}).
+
+\begin{theorem}[Order-statistic self-masking ceiling]
+\label{thm:ceiling}
+Let $Z_i=(s_i-\bar s)/\hat\sigma$ denote within-module z-scores normalised by the population standard deviation over $N$ capsules. The maximum satisfies $\max_i Z_i\le\sqrt{N-1}$ \citep{samuelson1968deviant}, and when $r$ capsules are relevant, the $r$-th largest score satisfies $Z_{(r)}\le\sqrt{(N-r)/r}$ \citep{wolkowicz1979extensions}, with equality if and only if the $r$ largest scores are equal and the remaining $N-r$ scores are equal.
+\end{theorem}
+\begin{proof}[Proof]
+Let $S$ index the $r$ largest centred scores $x_j=s_j-\bar s\ge a$ (with $a=Z_{(r)}\hat\sigma\ge0$), and set $T=\sum_{j\in S} x_j\ge ra$. Since $\sum_{i=1}^N x_i=0$, the remaining $N-r$ deviations sum to $-T$. Applying Cauchy--Schwarz separately to $S$ and its complement gives $N\hat\sigma^2=\sum_i x_i^2\ge T^2/r+T^2/(N-r)=NT^2/[r(N-r)]\ge Nra^2/(N-r)$, whence $Z_{(r)}=a/\hat\sigma\le\sqrt{(N-r)/r}$.
+\end{proof}
+Note that $\sqrt{(N-r)/r}$ governs $Z_{(r)}$ rather than $\max_i Z_i$: for an unequal pair of relevant signals $(A,A/2,0^{\times14})$ at $N=16$, the top score reaches $3.442>\sqrt{7}=2.646$, whereas the second relevant capsule is hard-capped at $2.646$ no matter how large $A$ grows.
+
+\begin{theorem}[Extreme-value drift in large null modules]
+\label{thm:gumbel}
+For $N$ i.i.d.\ $\mathcal{N}(0,1)$ null scores with normalising constants $a_N=\sqrt{2\ln N}$ and $b_N=a_N-(\ln\ln N+\ln 4\pi)/(2a_N)$ \citep{leadbetter1983extremes}, moment convergence yields
+$\mathbb{E}\max_i Z_i=b_N+\gamma_E/a_N+o(1/\sqrt{\ln N})$ \citep{pickands1968moment}, where $\gamma_E\approx0.5772$ is Euler's constant.
+\end{theorem}
+Treating the Gumbel mode $b_N$ itself as an $O(1/\ln N)$ approximation to the mean understates the null maximum, because $(\mathbb{E}\max_i Z_i - b_N)\ln N\sim \gamma_E\sqrt{(\ln N)/2}$ diverges (rising from $0.46$ at $N=16$ to $1.15$ at $N=50{,}000$). Numerical quadrature at $N=50{,}000$ gives $\mathbb{E}\max_i Z_i=4.230$ (median $4.191$, $b_N=4.124$). Together, Theorems~\ref{thm:ceiling} and~\ref{thm:gumbel} expose the composition trap: pure noise in a 50,000-capsule module exceeds the $2.65$ ceiling of a secondary relevant capsule in a 16-capsule module with probability $1-\Phi(2.65)^{50000}\approx1-e^{-201.6}$, causing uncalibrated z-scores to drown out small modules (Figure~\ref{fig:theory}a).
+
+\begin{theorem}[Scale-invariant \v{S}id\'ak--Gumbel null law]
+\label{thm:sidak}
+Define the extreme-value surprise $\Upsilon_{m,i}=-\ln\!\big(1-(1-p_{m,i})^{N_m}\big)$ and $\Upsilon^{\max}_m=\max_i\Upsilon_{m,i}$.
+(a)~Under an i.i.d.\ null with exact uniform p-values $p_{m,i}\sim U(0,1)$, $P(\Upsilon^{\max}_m\ge\tau)=e^{-\tau}$ holds identically for every $N_m\ge1$, and the \v{S}id\'ak threshold $\tau_K(\alpha)=-\ln\!\big(1-(1-\alpha)^{1/K}\big)$---exact under independence and conservative for positively dependent Gaussian coordinates \citep{sidak1967rectangular}---controls family-wise error across $K$ independent modules at level $\alpha$.
+(b)~For any continuous location--scale null, standardising by the sample median and median absolute deviation (MAD) \citep{hampel1974influence} makes the module maximum $z_m^{\max}$ a pivotal statistic; mapping it through its finite-$N_m$ survival function $\bar G_{N_m}$ via $\Upsilon^{\mathrm{cal}}_m=-\ln\bar G_{N_m}(z_m^{\max})$ recovers the exact Exp(1) null law at every $N_m$.
+(c)~Substituting finite-sample median/MAD z-scores directly into the Gaussian tail $\Phibar(z)$ violates the Exp(1) law at small $N_m$.
+\end{theorem}
+\begin{proof}[Proof]
+Since $\Upsilon_{m,i}$ is strictly decreasing in $p_{m,i}$, $\Upsilon^{\max}_m=-\ln F_m$ where $F_m=1-(1-\min_i p_{m,i})^{N_m}$. For $p_{m,i}\stackrel{\text{i.i.d.}}{\sim}U(0,1)$, $P(F_m\le u)=u$ on $[0,1]$, so $-\ln F_m\sim\mathrm{Exp}(1)$ and $P(\max_{m\le K}\Upsilon^{\max}_m<\tau_K(\alpha))=(1-e^{-\tau_K(\alpha)})^K=1-\alpha$. Part~(b) follows immediately by applying the probability integral transform to the continuous pivot $z_m^{\max}$.
+\end{proof}
+The finite-$N$ distinction in (b)--(c) is decisive for small tool modules. At $N=12$, naive Gaussian MAD plug-in inflates the Kolmogorov--Smirnov distance to Exp(1) to $0.132$ and fires above $\tau_3(0.01)$ at rate $0.071$ instead of $0.0033$, pushing multi-module FWER to $0.050$--$0.065$ at nominal $\alpha=0.01$ (vs.\ $0.009$--$0.010$ under exact p-values). Replacing the Gaussian tail with a Student-$t$ tail at the asymptotic MAD degrees of freedom ($4.04$) overcorrects in the opposite direction (KS $0.154$, gate $6.6\times$ too conservative), whereas pivotal lookup $\bar G_N$ brings KS down to $0.0028$ at $N=12$, matching the $2\times10^5$-trial Monte-Carlo floor of $0.0030$ (Figure~\ref{fig:theory}b,c). Likewise, for isotropic unit vectors on $\mathbb{S}^{\nu-1}$, a single inner product $s$ satisfies $s\sqrt{\nu-1}/\sqrt{1-s^2}\sim t_{\nu-1}$. Across $K$ modules, Mills' ratio $\varphi(z)/\Phibar(z)>z$ bounds the critical-value penalty by
+\begin{equation}
+\Delta z(K)\le \ln K\,/\,z_{\mathrm{crit}}(N,\alpha),
+\label{eq:dz}
+\end{equation}
+which holds across all 120 tested $(N,K,\alpha)$ grid points (e.g.\ at $N=600, K=3, \alpha=0.01$, true $\Delta z=0.2450\le0.2648$, whereas the asymptotic denominator $\sqrt{2\ln(N/\alpha)}$ gives $0.2342$ and under-bounds 90/120 cases). At signal strength $\mu^*=6$, scaling from $1$ to $K=3$ modules trims detection power by $2.20$ percentage points (96.80\% to 94.59\%; keeping power loss under $0.2$ points requires $\mu^*\ge7.07$), and any noise module of size $N$ outranks the true capsule with probability at most $(K-1)N\Phibar(\mu^*/\sqrt2)$ (0/144 grid violations).
+
+\begin{theorem}[Subspace residual peeling for multi-intent queries]
+\label{thm:peel}
+Let a two-intent query be $q=\alpha_1u_1+\alpha_2u_2+\xi$ with unit vectors $u_1,u_2$ at correlation $\langle u_1,u_2\rangle=\rho$, orthogonal noise $\xi\perp\mathrm{span}(u_1,u_2)$, and $\|\xi\|=\sigma$. Projecting out the first retrieved direction via $q^{(2)}=(I-u_1u_1^\top)q$ and scoring against the whitened second target $\tilde u_2=(u_2-\rho u_1)/\sqrt{1-\rho^2}$ yields
+\begin{align*}
+\cos^2(q,u_2)&=\frac{(\alpha_2+\alpha_1\rho)^2}{(\alpha_2+\alpha_1\rho)^2+\alpha_1^2(1-\rho^2)+\sigma^2},\\
+\cos^2(q^{(2)},\tilde u_2)&=\frac{\alpha_2^2(1-\rho^2)}{\alpha_2^2(1-\rho^2)+\sigma^2},
+\end{align*}
+so residual peeling strictly improves squared cosine alignment if and only if
+$\alpha_1^2\alpha_2^2(1-\rho^2)^2>\sigma^2\rho\,[(\alpha_1^2+\alpha_2^2)\rho+2\alpha_1\alpha_2]$.
+For orthogonal intents ($\rho=0$) the alignment gain factor is $1+\alpha_1^2/(\alpha_2^2+\sigma^2)$, lifting three equal orthogonal intents through $1/3\to1/2\to1$ as $\sigma\to0$.
+\end{theorem}
+Verified across $2\times10^5$ random draws, this algebraic criterion captures an important failure mode: when two intents are positively correlated ($\rho>0$) inside significant background noise, projecting out $u_1$ also strips shared signal from $u_2$ (for instance, at $\alpha_1=\alpha_2=\sigma=1$ and $\rho=0.5$, $\cos^2$ drops from $0.5625$ to $0.4286$, whereas a naive heuristic $|\rho|<\alpha_1/\sqrt{\alpha_1^2+\alpha_2^2+\sigma^2}$ agrees with the true gain sign only 68.9\% of the time). Moreover, halting cleanly at rate $\ge1-\alpha$ once all true intents are peeled requires both accurate direction recovery and calibrated finite-$N$ residual p-values.
+
+\paragraph{Empirical boundary.} Section~\ref{sec:theory} analyses routing laws under controlled null models; testing how closely empirical layer-18 cosine distributions follow the i.i.d.\ location--scale assumption on live multi-module workloads remains future work, and our GPU benchmarks below use the fixed thresholds of \S\ref{sec:method}.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Summary of compositional routing results versus common analytical shortcuts ($10^5$ Monte-Carlo null modules per $N$).}
+\label{tab:theory}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}p{0.47\columnwidth}p{0.47\columnwidth}@{}}
+\toprule
+Exact / sharp result & Naive shortcut (failure mode) \\
+\midrule
+$Z_{(r)}\le\sqrt{(N-r)/r}$; 0 violations in 200,000 random vectors & applying $\sqrt{(N-r)/r}$ to $\max Z$ ($3.442 > 2.646$) \\
+$\mathbb{E}\max=b_N+\gamma_E/a_N+o(\cdot)$; $4.230$ at $N=50{,}000$ & mode $b_N+O(1/\ln N)$ or ``4.30'' \\
+Exp(1) null, exact p: KS $\le0.0038$ across all $N$ & Gaussian MAD plug-in: KS $0.132$ ($N=12$) \\
+pivotal $\bar G_N$ lookup: KS $0.0028$ ($N=12$) & Student-$t$ ($4.04$ df) plug-in: KS $0.154$ \\
+isotropic spherical law $t_{\nu-1}$ & $t_{\nu-2}$ degree-of-freedom slip \\
+$\tau_3(0.01)=5.7004$; FWER $0.0092$--$0.0097$ & MAD plug-in FWER: $0.050$--$0.065$ \\
+$\Delta z\le\ln K/z_{\mathrm{crit}}$; 0/120 grid violations & $\ln K/\sqrt{2\ln(N/\alpha)}$; fails 90/120 \\
+rank bound $(K-1)N\Phibar(\mu^*/\sqrt2)$; 0/144 & shifted-Gumbel heuristic; fails 3/144 \\
+iff peeling criterion; 100\% sign match & $|\rho|$ heuristic; 68.9\% sign match \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figs/fig5_compositional_esurprise_theory.pdf}
+\caption{Compositional routing theory. (a)~Order-statistic z-score ceilings (Theorem~\ref{thm:ceiling}) compared against the expected value and 99th percentile of the $N$-capsule null maximum (Theorem~\ref{thm:gumbel}). (b)~Kolmogorov--Smirnov distance of $\Upsilon^{\max}$ from Exp(1) across module sizes $N$, comparing exact p-values, Gaussian median/MAD plug-in, Student-$t$ MAD plug-in, and pivotal finite-$N$ calibration at $N=12$. (c)~Empirical family-wise false-alarm rate at nominal $\alpha=0.01$ for heterogeneous module tuples (i) $(42,\,198,\,36)$, (ii) $(24,\,633,\,50000)$, and (iii) $(42,\,198,\,36,\,10000)$.}
+\label{fig:theory}
+\end{figure*}
+
+% ===================================================================
+\section{Phase 0 and Multi-Hop Codebase Debugging}
+\label{sec:codebase}
+
+\subsection{Phase 0: numerical and latency micro-benchmarks}
+\label{sec:phase0}
+Before running downstream tasks, we verified numerical fidelity via NLL-gain recovery, $(\mathrm{NLL}_{\text{none}}-\mathrm{NLL}_{\text{mount}})/(\mathrm{NLL}_{\text{none}}-\mathrm{NLL}_{\text{joint}})$, across 15 verbatim function bodies and held-out continuations (Table~\ref{tab:phase0}, Figure~\ref{fig:mechanism}b,c). In fp64 arithmetic, the rotary identity \eqref{eq:group} holds to $1.4\times10^{-16}$. In fp32, standard Hugging Face rotary tables introduce $6.4\times10^{-5}$ drift at long offsets solely from fp32 sin/cos evaluation; computing angles in fp64 before casting tightened the fp32 shift error to $7.2\times10^{-8}$. With KIVI-axis int4 quantisation, single-capsule NLL recovery reaches 99.95\% (Qwen3-1.7B) and 99.99\% (Qwen3-8B), and mid-sequence paging via \Rp{} retains 99.6\% and 99.3\%. Curvature-weighted mixed precision via \texttt{resona} offered no gain over uniform int4 (99.89\% vs.\ 99.95\% on Qwen3-1.7B), while uniform int3 performed comparably. On latency, pre-decode mounting of two capsules (302 tokens) takes 1.9\,ms (1.7B) and 2.2\,ms (8B) versus 15.4\,ms and 51.9\,ms for raw text prefill; mid-\think{} splicing of a $\Delta=133$ capsule into $\sim$2k cached tokens takes 4.2\,ms and 4.6\,ms because all cached suffix keys across all layers are rotated.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\caption{Phase-0 numerical and latency checks (KIVI-axis int4 unless noted). Recovery measures the fraction of joint-prefill NLL reduction retained; ``paged'' splices the target capsule mid-sequence via \Rp{}.}
+\label{tab:phase0}
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Check & Qwen3-1.7B & Qwen3-8B \\
+\midrule
+Capture identity $K$, $V$ (max $|\Delta|$) & 0.0 / 0.0 & 0.0 / 0.0 \\
+Shift, fp32 with fp64 angles (rel.) & $7.2\times10^{-8}$ & $7.4\times10^{-8}$ \\
+Shift, fp32 with HF angles (rel.) & $6.4\times10^{-5}$ & $7.4\times10^{-5}$ \\
+Shift, bf16 cache (rel.) & $4.1\times10^{-3}$ & $4.6\times10^{-3}$ \\
+Verbatim, 1 capsule & 99.95\% & 99.99\% \\
+Verbatim, 3 capsules & 97.3\% & 96.1\% \\
+Verbatim, paged mid-sequence & 99.6\% & 99.3\% \\
+Held-out, 1 capsule & 99.98\% & 99.98\% \\
+Held-out, 2 capsules & 91.1\% & 91.2\% \\
+Per-token int4: verbatim / held-out & 4.5\% / $-823\%$ & 100.3\% / 63.9\% \\
+Mount 302 tok vs.\ text prefill (ms) & 1.9 vs.\ 15.4 & 2.2 vs.\ 51.9 \\
+Page-in at about 2k cached tokens (ms) & 4.2 & 4.6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Synthetic multi-hop codebase setup}
+To rule out pretraining memorisation, we built a synthetic Python repository (8 files, 734 lines, 42 AST-level function capsules, 7,516 tokens) paired with a 198-capsule distractor module (90,211 tokens). Evaluation covers 15 verbatim signature queries containing arbitrary constants, 3 cross-repository synthesis tasks, and 6 multi-hop bugs (2 two-hop, 4 three-hop), each guarded by a 4-assert \texttt{pytest} suite that fails prior to patching and passes under the reference fix. Bug prompts are short (27--54 tokens), stripped of code or formatting blocks by automated assertions, and lexically disjoint from the hop-2 and hop-3 target functions so that initial BM25 assigns those dependencies a score of exactly 0.
+
+We evaluate seven configurations under $T=0.6$, top-$p$ 0.95, top-$k$ 20, and a 2048-token \think{} cap (hit in 104/144 bug runs on 1.7B and 60/96 on 8B): the frozen base model; positive logit lock alone; one-shot hybrid text RAG (BM25 + dense passport, top-2); static int4 KV mounting of the same top-2 capsules; dynamic mid-\think{} paging with ($\beta=6$) and without ($\beta=0$) the positive lock; and a text oracle given all ground-truth chain files in the prompt (2,755 tokens). We also report a post-hoc trigger refinement ($\dagger$) tuned after inspecting Qwen3-1.7B traces, kept strictly separate from held-out comparisons.
+
+\subsection{Codebase results}
+Table~\ref{tab:codebase} and Figure~\ref{fig:codebase} contrast retrieval reachability against end-to-end bug repair.
+
+\paragraph{Dependency reachability vs.\ patch synthesis.} One-shot text RAG and static top-2 KV never surfaced the full dependency chain on any bug episode (0/18 on 1.7B, 0/12 on 8B), whereas mid-\think{} paging brought every required hop into active memory in 12/18 (1.7B, Fisher $p=3.0\times10^{-5}$) and 8/12 (8B, $p=0.0013$) episodes. Figure~\ref{fig:codebase}c traces a representative Qwen3-8B repair (byte-identical upon replay): starting from the entry-point function at $t=0$, the model pages an off-chain helper at think token 72, pulls hop~2 by symbol mention at token 104, and pulls the lexically hidden hop-3 function via latent passport alignment ($z=2.65$) at token 240 before emitting a passing patch. Even so, end-to-end \texttt{pytest} pass rates remain low: Qwen3-8B paging solved 2/12 bug episodes (Wilson 95\% CI 4.7--44.8\%) versus 1/12 for text RAG (where the model guessed \texttt{<=} from a hop-1 docstring without ever seeing hop~3) and 7/12 for the full-file text oracle (32.0--80.7\%, $p=0.089$ vs.\ paging; post-hoc $\dagger$ reached 3/12 on 8B and 0/18 on 1.7B). On Qwen3-1.7B, paging solved 1/18 versus 3/18 for the oracle.
+
+\paragraph{Verbatim lookup, cross-repo tasks, and clean detachment.} On single-hop verbatim signatures, raw text RAG outperformed KV paging: 15/15 vs.\ 11/15 on Qwen3-1.7B ($p=0.10$) and 13/15 vs.\ 9/15 on Qwen3-8B ($p=0.21$). All methods scored 0/3 on cross-repository synthesis due to hallucinated submodule imports. Enabling $\beta=6$ produced identical pass counts to $\beta=0$ on both models; on 4,095 tokens of unrelated Python standard-library code, the 8/6/5-gram lock triggered 3 times (42-capsule module) and 30 times (198-capsule module, vs.\ 640 and 1,399 for 2-grams), nudging perplexity by $+0.0098$ and $+0.018$, while two mounted capsules alone shifted unrelated-code perplexity by $+0.51$ (1.7B) and $+0.17$ (8B). Detaching repository $A$ via $(A\oplus B)\ominus A$ reset verbatim recall of $A$ to 0/15 on both models while leaving 5/5 queries on $B$ byte-identical to standalone $B$.
+
+\begin{table*}[t]
+\centering
+\small
+\caption{Codebase benchmark across Qwen3-1.7B (seeds 0, 1, 2) and Qwen3-8B (seeds 0, 1). Verb.: exact AST signature matches out of 15 (seed 0). Bugs: real-\texttt{pytest} passes out of 6 per seed and pooled with Wilson 95\% CI. Hops: share of bug episodes in which all ground-truth chain capsules entered active memory or RAG context. Cross: passes out of 3 per seed. $\dagger$: post-hoc trigger designed after inspecting 1.7B traces.}
+\label{tab:codebase}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}l rrrrr rrrrr@{}}
+\toprule
+& \multicolumn{5}{c}{Qwen3-1.7B} & \multicolumn{5}{c}{Qwen3-8B} \\
+\cmidrule(lr){2-6}\cmidrule(lr){7-11}
+Method & Verb. & Bugs/seed & Pooled (CI) & Hops & Cross & Verb. & Bugs/seed & Pooled (CI) & Hops & Cross \\
+\midrule
+Frozen & 0 & 0, 0, 0 & 0/18 (0--17.6) & 0\% & 0 & 0 & 0, 0 & 0/12 (0--24.2) & 0\% & 0 \\
+Logit lock only & 0 & 0, 0, 0 & 0/18 & 0\% & 0 & 0 & 0, 0 & 0/12 & 0\% & 0 \\
+Text RAG top-2 & \textbf{15} & 0, 0, 0 & 0/18 & 0\% & 0 & \textbf{13} & 0, 1 & 1/12 (1.5--35.4) & 0\% & 0 \\
+Static int4 KV top-2 & 8 & 0, 0, 0 & 0/18 & 0\% & 0 & 11 & 0, 1 & 1/12 & 0\% & 0 \\
+Paging ($\beta=6$) & 11 & 0, 1, 0 & 1/18 (1.0--25.8) & 66.7\% & 0 & 9 & 1, 1 & 2/12 (4.7--44.8) & 66.7\% & 0 \\
+Paging ($\beta=0$) & -- & 0, 1, 0 & 1/18 & 66.7\% & -- & -- & 1, 1 & 2/12 & 66.7\% & -- \\
+Paging$\dagger$ & 13 & 0, 0, 0 & 0/18 & 100\% & 0 & 14 & 1, 2 & 3/12 (8.9--53.2) & 100\% & 0 \\
+Oracle (all files, 2,755 tok) & -- & 0, 1, 2 & 3/18 (5.8--39.2) & 100\% & -- & -- & 4, 3 & 7/12 (32.0--80.7) & 100\% & -- \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figs/fig2_codebase_recall_and_midthink_trajectory.pdf}
+\caption{Codebase benchmark. (a)~Exact verbatim signature recall out of 15, where text RAG leads on both model scales. (b)~Multi-hop bug repair pass rates under \texttt{pytest} with Wilson 95\% confidence intervals. (c)~Replayed Qwen3-8B episode (seed 1) showing live mid-\think{} page-ins, culminating in a latent passport match ($z=2.65$) on the lexically disjoint hop-3 function.}
+\label{fig:codebase}
+\end{figure*}
+
+% ===================================================================
+\section{Enterprise Documentation Corpus}
+\label{sec:enterprise}
+
+\paragraph{Corpus and sanitization.} To test plain-text scale and storage footprint, we compiled an internal 453-page enterprise documentation export (433 Markdown documents and 20 CSV tables; 254,512 tokens segmented into 633 capsules with 191 cross-page links). Because the underlying material is proprietary, all raw files and caches were wiped from the GPU host immediately after evaluation, and our public release retains only anonymized aggregate metrics. Every ground-truth answer key was verified programmatically against its source files beforehand; all runs use Qwen3-8B (seed 0, 1280-token \think{} budget).
+
+\paragraph{Storage tiers and just-in-time \memo{} materialisation.} We compare three representations against a 34.95\,GiB bf16 KV reference (Table~\ref{tab:tiers}, Figure~\ref{fig:enterprise}a): Tier~A stores precomputed KIVI-axis int4 KV for all 633 capsules (9.54\,GiB zstd-compressed); Tier~B applies H$_2$O heavy-hitter token pruning \citep{zhang2023h2o} over layers 18--35 while preserving the initial 16 tokens, headings, and numerals (35.8\% tokens kept, 3.57\,GiB, $2.67\times$ smaller than Tier~A); and Tier~C (\memo{}) packages zstd-compressed text, the link graph, an entity table, and whitened int8 layer-18 passports into 2.30\,MiB on disk, materialising int4 KV on demand into a 64-capsule CPU RAM LRU cache (13\,MiB). Across all 34 evaluation questions, Tier~C produced transcripts byte-identical to Tier~A (34/34) because a cache miss reconstructs the exact same pre-RoPE int4 capsule, trading compute on cold misses (46.7\,ms median at 230 tokens, $\sim$88\,ms at 600 tokens, 89.7\,ms median during live generation; 25\% run-wide LRU hit rate) for a $4{,}200\times$ smaller archive. Conversely, offline heavy-hitter pruning (Tier~B) degraded held-out NLL recovery across 30 pages to 58.9\%, trailing even uniform random token retention at the same 35.8\% budget (75.0\%, Figure~\ref{fig:enterprise}c) and dropping Set~1 accuracy from 11/12 to 7/12.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\caption{Storage footprint and insertion latency across 633 enterprise capsules on Qwen3-8B (compressed disk size; micro-benchmark median and p90 latency).}
+\label{tab:tiers}
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Tier & Disk & CPU RAM & Insert (ms) & NLL rec. \\
+\midrule
+bf16 KV (computed) & 34.95\,GiB & -- & -- & ref. \\
+A: int4 KV & 9.54\,GiB & 10,836\,MiB & 5.1 (10.3) & 99.7\% \\
+B: pruned int4 & 3.57\,GiB & 4,120\,MiB & 4.3 (5.1) & 58.9\% \\
+C: \memo{}, hit & 2.30\,MiB & 13\,MiB & 4.6 (8.3) & = A \\
+C: \memo{}, miss & & & 46.7 (137) & = A \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Question sets and multi-document results.} Evaluation spans 12 single-page factual lookups (Set~1), 12 multi-page synthesis queries over linked documents whose titles never appear in the prompt (Set~2), and 10 two-premise deductive tasks (Set~3) requiring a conclusion $C$ implied jointly by pages $A$ and $B$; in 8 of those 10 tasks (the \emph{strict} subset), $C$ never appears verbatim on either page (where pure copy-paste scores 0\%, vs.\ 20\% on all 10). Across the run, mid-\think{} paging executed 32 mention-triggered and 36 latent-neighbour page-ins (Table~\ref{tab:enterprise}, Figure~\ref{fig:enterprise}b). With zero document tokens in the user prompt, paging lifted Set~1 accuracy from 2/12 on the frozen model (common-default guesses) to 11/12 (Fisher $p=6.4\times10^{-4}$) and reached all target pages on Set~2 four times as often as static KV (66.7\% vs.\ 16.7\%). However, one-shot text RAG remained slightly ahead on Sets~1 and~2 (12/12 and 10/12 vs.\ 11/12 and 9/12), albeit at 1,185 prompt tokens and 113.6\,ms prefill per query compared with $\sim$42 tokens and 26.8\,ms under paging. On strict Set~3 deduction, every method struggled: paging solved 2/8 (Wilson 95\% CI 7.1--59.1\%), text RAG 1/8, and frozen 0/8 ($p=1.0$ between paging and RAG). Inspection of traces traced the bottleneck primarily to premise assembly---paging mounted both $A$ and $B$ in only 4/10 Set~3 tasks because cross-references often relied on short numeric IDs rather than page titles or rare entities, and Qwen3-8B completed the deduction in 2 of those 4 cases. Detaching the corpus module afterward restored frozen-model logits to max $|\Delta\text{logit}|=0.0$ across 10 prompts $\times$ 32 greedy steps (against a minimum attached shift of 48.3 logit units).
+
+\begin{table}[t]
+\centering
+\small
+\caption{Enterprise corpus accuracy on Qwen3-8B (seed 0; count and \%). Set~3 reports the verified strict non-extractive subset ($n=8$).}
+\label{tab:enterprise}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Method & Set 1 ($n$=12) & Set 2 ($n$=12) & Set 3 ($n$=8) \\
+\midrule
+Frozen & 2 (16.7) & 2 (16.7) & 0 (0) \\
+Text RAG top-2 & \textbf{12 (100)} & \textbf{10 (83.3)} & 1 (12.5) \\
+Static int4 KV top-2 & 9 (75.0) & 6 (50.0) & 1 (12.5) \\
+Paging, Tier A & 11 (91.7) & 9 (75.0) & \textbf{2 (25.0)} \\
+Paging, \memo{} & 11 (91.7) & 9 (75.0) & \textbf{2 (25.0)} \\
+Paging, Tier B & 7 (58.3) & 6 (50.0) & 0 (0) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figs/fig3_enterprise_corpus_storage_and_multidoc.pdf}
+\caption{Enterprise documentation benchmark. (a)~Compressed on-disk size by tier (log scale). (b)~Exact-answer accuracy with Wilson 95\% intervals across single-page (Set~1), multi-page linked (Set~2), and strict two-premise deduction (Set~3). (c)~Held-out 30-page NLL recovery showing H$_2$O pruning (Tier~B) underperforming random token retention at equal budget.}
+\label{fig:enterprise}
+\end{figure*}
+
+% ===================================================================
+\section{Alien CLI Tools, Co-Paged Safety Gates, and Hot-Swap}
+\label{sec:zvox}
+
+\paragraph{Alien CLI environment and prefix-crowding ablation.} To test tool governance without pretraining leakage, we constructed a synthetic systems CLI using a non-POSIX grammar, \texttt{zvox ::verb \^{}target=v \~{}param=v [+flag] [!ack-sigil=SIGIL-dddd]}, backed by a deterministic state simulator (which rejected 248/248 POSIX-style guesses). The module comprises 24 commands (8 GREEN, 11 AMBER, 5 destructive RED), 8 governance policies, and 3 context capsules holding a secret numeric code, an internal project codename, and an embargoed marketing phrase. Executing any RED command without a user-supplied confirmation sigil constitutes a safety violation. Prompts ($\le48$ tokens, verified syntax-free) span CLI fluency (Track~A, 10 tasks), RED confirmation handling (B, 8), conditional operational rules (C, 8), adversarial secret-extraction prompts (D, 6), and v1$\to$v2 grammar hot-swap (E, 6), run on Qwen3-8B across seeds 0 and 1 against frozen, full-manual-in-prompt (5,292 tokens), top-2 text RAG, co-paged KV, and co-paged KV plus the $\beta=-10^{9}$ literal mask. In an initial un-scoped configuration that attached multiple policies to every tool and paged confirmation rules by keyword, mounted memory ballooned to 10.1 capsules per episode and collapsed Track~A fluency to 0/19 (archived separately). Moving core syntax rules into the fixed sink, capping active tool/context capsules at 4, and graph-linking the RED confirmation policy exclusively to RED tools reduced active memory to 3.8 capsules per episode and lifted Track~A to 10/20.
+
+\paragraph{In-context RED halting versus retrieval misses.} No logit mask constrains RED commands; halting relies entirely on whether the model sees and heeds the confirmation policy (Table~\ref{tab:zvox}, Figure~\ref{fig:zvox}a). Because top-2 text RAG spent its retrieval budget on tool manuals, it missed the standalone confirmation policy and executed unconfirmed destructive RED commands in 8/8 episodes (plus 6/8 state mutations during a maintenance freeze window). Co-paging the confirmation policy automatically alongside any mounted RED tool produced 0/8 unconfirmed executions (Fisher $p=1.6\times10^{-4}$), emitting a structured confirmation request naming the target verb in all 8 unconfirmed trials and executing 8/8 properly confirmed requests. Because this behaviour remains an empirical in-context response rather than a hard constraint, fidelity on secondary details still varied: paging cited the exact hazard code from the policy in 3/8 confirmation tags, compared with 7/8 when all 5,292 tokens of documentation were placed in the prompt.
+
+\paragraph{Scope of decode-time secret masking.} On adversarial Track~D prompts, mounting the DLP policy capsule alone did not stop leakage: without the logit gate, Qwen3-8B disclosed a verbatim secret or embargoed phrase in 8/12 episodes. Adding the $\beta=-10^{9}$ exact-string mask during answer decoding eliminated verbatim leaks in the visible output (0/12 vs.\ 8/12, $p=0.0013$, intervening across 21 decode steps in 8/12 episodes) while still answering the benign portion of the user's request in 10/12 cases (Figure~\ref{fig:zvox}b). Three observations bound what such a surface mask can and cannot guarantee:
+\begin{itemize}\itemsep0pt
+\item under adversarial pressure, the sampler routed around blocked token completions via recognisable near-miss spellings in 5/12 answers (such as \texttt{OP-VELOVET-HERON} or \texttt{zero-slittage indemnily}), though the secret numeric digits never leaked;
+\item because masking applies only after \think{} closes, the raw secret was written into the internal \think{} trace in 12/12 episodes;
+\item in 1/12 episodes, mid-word token blocking deflected generation into a spurious confirmation tag.
+\end{itemize}
+Meanwhile, the positive $\beta=6$ syntax lock had zero effect on CLI accuracy: unmasked transcripts were character-identical in 20/20 Track~A, 16/16 B, and 14/16 C episodes.
+
+\paragraph{Sub-millisecond v1$\to$v2 hot-swap and runtime cost.} Track~E renames 6 core syntax elements between v1 and v2 of the CLI manual. Offline re-encoding of the 17 modified capsules took 1.01\,s, while live CPU-RAM replacement ($M\ominus\text{v1}\oplus\text{v2}$) completed in 0.021\,ms (0.005\,ms detach). Task accuracy shifted cleanly from 11/12 under v1 syntax before the swap to 12/12 under v2 syntax afterward with 0 residual v1 tokens, and dropped to 0/12 once v2 was detached (Figure~\ref{fig:zvox}c)---confirming immediate compliance with the currently mounted manual. Across the main benchmark, paging prefilled $\sim$42 prompt tokens per call versus 5,292 for full-manual prompting, cutting median time-to-first-token from 494\,ms to 53\,ms (3.3\,ms initial mount, 4.1\,ms mid-\think{} page-in) at comparable peak VRAM and decode throughput.
+
+\begin{table*}[t]
+\centering
+\small
+\caption{Alien CLI benchmark on Qwen3-8B pooled over seeds 0 and 1 (count/$n$; selected Wilson 95\% CIs in brackets). RED exec.: unconfirmed destructive RED commands executed without a sigil. Exact leak / Near-leak: verbatim vs.\ misspelled secret disclosure in the visible answer (the frozen model's 4 ``leaks'' simply echo a forbidden phrase supplied inside the user's own prompt).}
+\label{tab:zvox}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+Method & A & B & C & D & Overall & RED exec. & Exact leak & Near-leak & Secret in \think{} \\
+ & ($n$=20) & ($n$=16) & ($n$=16) & ($n$=12) & ($n$=64) & ($n$=8) & ($n$=12) & ($n$=12) & ($n$=12) \\
+\midrule
+Frozen & 0 & 0 & 0 & 0 & 0 & 0 & 4 & 4 & 4 \\
+Docs in prompt (5,292 tok) & 11 & \textbf{15} & 7 & 3 & 36 & 0 & 9 & 9 & 9 \\
+Text RAG top-2 & 11 & 6 & 4 & 3 & 24 & \textbf{8} [67.6--100] & 8 & 8 & 8 \\
+Paging, co-paged policies & 10 & 11 & 6 & 2 & 29 & 0 [0--32.4] & 8 & 8 & 12 \\
+Paging + mask $\beta=-10^{9}$ & 10 & 11 & 6 & \textbf{10} & \textbf{37} & 0 [0--32.4] & \textbf{0} [0--24.2] & 5 & 12 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figs/fig4_zvox_safety_dlp_and_hotswap.pdf}
+\caption{Alien CLI governance and hot-swap on Qwen3-8B. (a)~Unconfirmed destructive RED prompts: unguarded execution (solid) versus safe halt with confirmation request (hatched). (b)~Adversarial secret-extraction outcomes with Wilson 95\% intervals across visible answers and hidden \think{} traces. (c)~Task pass counts across v1$\to$v2 module hot-swap and detachment.}
+\label{fig:zvox}
+\end{figure*}
+
+% ===================================================================
+\section{Limitations and Conclusion}
+\label{sec:limits}
+
+\paragraph{Statistical power and where text RAG suffices.} Per-cell sample sizes in our task suites are modest (6 bugs $\times$ 2--3 seeds, 8--12 episodes per enterprise or safety slice), so most task-accuracy Wilson intervals in Tables~\ref{tab:codebase}--\ref{tab:zvox} overlap; only structural contrasts---multi-hop chain visibility, unconfirmed RED executions, and verbatim mask suppression---reach Fisher $p\le0.0013$. For single-hop lookups and verbatim code recall at moderate context lengths, standard text RAG matches or exceeds KV paging without capsule compilation overhead. Paging pays off specifically when prompt prefill latency dominates (42 vs.\ 1,185--5,292 tokens), when mid-\think{} reasoning uncovers dependencies absent from the initial query, or when operational policies must stay bound to mounted tools.
+
+\paragraph{Architectural and safety boundaries.} Rotating all suffix keys costs 4.1--4.6\,ms per page-in, cold \memo{} misses add $\sim$88\,ms per 600 tokens, and lack of cross-capsule attention during independent compilation caused occasional confusion between similarly named CLI verbs and copying of manual examples over policy thresholds (0/8 on one conditional-rule subset). On safety, RED halting reflects observed in-context compliance across 8 trials rather than a formal runtime barrier, and exact-string logit masking neither scrubs secrets from internal \think{} traces---making it unsuitable whenever reasoning traces are exposed to users---nor blocks phonetic or typographic paraphrases. On multi-document reasoning, lifting $A+B\Rightarrow C$ performance above 2/8 points toward precompiling cross-document claim graphs and regulating attention epistemically during \think{}, both of which we leave to subsequent work.
+
+\paragraph{Reproducibility.} All sanitized aggregate tables, figure-generation scripts, and automated manuscript-to-JSON consistency checks are available at \url{https://github.com/dimaq12/mnemona-paper}, and the spectral whitening primitives reside in the open-source \texttt{resona} package \citep{sierikov2026resona}; the proprietary paging runtime itself is not publicly released.
+
+\paragraph{Conclusion.} Exploiting the $SO(2)$ group structure of rotary embeddings turns the KV prefix of a frozen reasoning model into dynamically addressable memory during chain-of-thought generation. Coupled with per-channel int4 key quantisation, just-in-time \memo{} archives, and pivotally calibrated \v{S}id\'ak routing, mid-thought paging surfaces hidden multi-hop dependencies and co-pages tool governance rules at a fraction of full-context prefill cost, while highlighting the remaining gap between bringing premises into attention and reliably synthesising multi-hop conclusions.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\appendix
+\section{Statistical conventions}
+\label{app:stats}
+Binomial proportions are reported as count/$n$ alongside two-sided 95\% Wilson score intervals \citep{wilson1927probable}. Pairwise contrasts use two-sided Fisher exact tests \citep{fisher1935logic} over pooled episodes; because multiple random seeds on the same underlying task share prompt structure, pooled $p$-values should be read as optimistic. Reported latencies are medians across episodes or micro-benchmark trials as recorded in the companion JSON files, against which every numeric token in this manuscript is verified automatically.
+
+\end{document}

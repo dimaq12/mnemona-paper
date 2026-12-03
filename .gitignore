@@ -1,0 +1,10 @@
+build/
+__pycache__/
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+.private_terms.txt
+paper/*_ru.*
+paper/figs_ru/
