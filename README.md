@@ -2,7 +2,7 @@
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24782171.svg)](https://doi.org/10.5281/zenodo.24782171)
 
-**Author:** Dmitry Sierikov (`dmitry.serikoff@gmail.com`) · **Preprint PDF:** [`paper/mnemona_preprint.pdf`](paper/mnemona_preprint.pdf) · **Zenodo DOI:** [`10.5281/zenodo.24782171`](https://doi.org/10.5281/zenodo.24782171) (v1.0.0: [`10.5281/zenodo.24782172`](https://doi.org/10.5281/zenodo.24782172))
+**Author:** Dmitry Sierikov (`dmitry.serikoff@gmail.com`) · **Preprint PDF:** [`paper/mnemona_preprint.pdf`](paper/mnemona_preprint.pdf) · **Zenodo DOI:** [`10.5281/zenodo.24782171`](https://doi.org/10.5281/zenodo.24782171) (v1.0.1: [`10.5281/zenodo.24782403`](https://doi.org/10.5281/zenodo.24782403))
 
 This repository contains the two-column LaTeX manuscript, the sanitized aggregate datasets underlying every table and figure, the figure-generation pipeline, and an automated verifier that cross-checks every numeric token in the paper against the JSON records.
 
